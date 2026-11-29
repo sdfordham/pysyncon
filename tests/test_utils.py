@@ -187,3 +187,114 @@ class TestPlaceboTests(unittest.TestCase):
     @patch("pysyncon.utils.plt")
     def test_gaps_plot_mspe_threshold(self, mock_plt: Mock):
         self.placebo_test.gaps_plot(treatment_time=3, mspe_threshold=1)
+
+
+class TestPlaceboTestPvalue(unittest.TestCase):
+    def setUp(self):
+        # Time periods 1-6 with treatment from time period 4 onwards, so the
+        # pre-treatment period is (1, 2, 3) and post-treatment is (4, 5, 6).
+        self.treatment_time = 4
+        self.time = pd.Index([1, 2, 3, 4, 5, 6], name="time")
+        self.placebo_test = PlaceboTest()
+
+    def set_gaps(self, treated: list, placebos: dict):
+        self.placebo_test.gaps = pd.DataFrame(placebos, index=self.time)
+        self.placebo_test.treated_gap = pd.Series(
+            treated, index=self.time, name="treated"
+        )
+        self.placebo_test.time_optimize_ssr = list(self.time)
+
+    def test_pre_post_mspe(self):
+        gaps = pd.DataFrame({"A": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}, index=self.time)
+        pre_mspe, post_mspe = PlaceboTest._pre_post_mspe(gaps, self.treatment_time)
+        self.assertAlmostEqual(pre_mspe["A"], (1.0 + 4.0 + 9.0) / 3)
+        self.assertAlmostEqual(post_mspe["A"], (16.0 + 25.0 + 36.0) / 3)
+
+        pre_mspe, post_mspe = PlaceboTest._pre_post_mspe(gaps["A"], self.treatment_time)
+        self.assertAlmostEqual(pre_mspe, (1.0 + 4.0 + 9.0) / 3)
+        self.assertAlmostEqual(post_mspe, (16.0 + 25.0 + 36.0) / 3)
+
+    def test_pvalue_treated_largest(self):
+        # The treated unit counts itself so the smallest p-value is 1 / 4.
+        self.set_gaps(
+            treated=[1.0, 1.0, 1.0, 5.0, 5.0, 5.0],
+            placebos={
+                "A": [1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+                "B": [1.0, 1.0, 1.0, 3.0, 3.0, 3.0],
+                "C": [2.0, 2.0, 2.0, 1.0, 1.0, 1.0],
+            },
+        )
+        self.assertAlmostEqual(
+            self.placebo_test.pvalue(treatment_time=self.treatment_time), 1 / 4
+        )
+
+    def test_pvalue_treated_smallest(self):
+        self.set_gaps(
+            treated=[2.0, 2.0, 2.0, 1.0, 1.0, 1.0],
+            placebos={
+                "A": [1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+                "B": [1.0, 1.0, 1.0, 3.0, 3.0, 3.0],
+                "C": [1.0, 1.0, 1.0, 5.0, 5.0, 5.0],
+            },
+        )
+        self.assertAlmostEqual(
+            self.placebo_test.pvalue(treatment_time=self.treatment_time), 1.0
+        )
+
+    def test_pvalue_ties(self):
+        # A placebo unit with the same ratio as the treated unit is counted.
+        self.set_gaps(
+            treated=[1.0, 1.0, 1.0, 3.0, 3.0, 3.0],
+            placebos={
+                "A": [2.0, 2.0, 2.0, 6.0, 6.0, 6.0],
+                "B": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                "C": [1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            },
+        )
+        self.assertAlmostEqual(
+            self.placebo_test.pvalue(treatment_time=self.treatment_time), 2 / 4
+        )
+
+    def test_pvalue_treatment_time_not_pre_treatment(self):
+        # Placebo A has a large gap only at the treatment time, which must
+        # count towards its post-treatment MSPE and not its pre-treatment
+        # MSPE: its ratio is then 34 against 9 for the treated unit.
+        self.set_gaps(
+            treated=[1.0, 1.0, 1.0, 3.0, 3.0, 3.0],
+            placebos={"A": [1.0, 1.0, 1.0, 10.0, 1.0, 1.0]},
+        )
+        self.assertAlmostEqual(
+            self.placebo_test.pvalue(treatment_time=self.treatment_time), 1.0
+        )
+
+    def test_pvalue_raises(self):
+        with self.assertRaises(ValueError):
+            self.placebo_test.pvalue(treatment_time=self.treatment_time)
+
+        self.set_gaps(
+            treated=[1.0, 1.0, 1.0, 3.0, 3.0, 3.0],
+            placebos={"A": [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]},
+        )
+        with self.assertRaises(ValueError):
+            self.placebo_test.pvalue(treatment_time=1)
+        with self.assertRaises(ValueError):
+            self.placebo_test.pvalue(treatment_time=7)
+
+    @patch("pysyncon.utils.plt")
+    def test_gaps_plot_mspe_threshold_pre_treatment(self, mock_plt: Mock):
+        # Placebo A matches as well as the treated unit pre-treatment and has
+        # a large gap only at the treatment time so it must be kept, placebo B
+        # matches poorly pre-treatment so must be removed.
+        self.set_gaps(
+            treated=[1.0, 1.0, 1.0, 3.0, 3.0, 3.0],
+            placebos={
+                "A": [1.0, 1.0, 1.0, 100.0, 1.0, 1.0],
+                "B": [5.0, 5.0, 5.0, 1.0, 1.0, 1.0],
+            },
+        )
+        self.placebo_test.gaps_plot(
+            treatment_time=self.treatment_time, mspe_threshold=2.0
+        )
+
+        placebo_gaps = mock_plt.plot.call_args_list[0].args[0]
+        self.assertEqual(list(placebo_gaps.columns), ["A"])

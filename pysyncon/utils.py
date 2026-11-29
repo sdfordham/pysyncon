@@ -255,6 +255,33 @@ class PlaceboTest:
             dataprep.treatment_identifier
         )
 
+    @staticmethod
+    def _pre_post_mspe(
+        gaps: Union[pd.DataFrame, pd.Series], treatment_time: int
+    ) -> tuple[Union[pd.Series, float], Union[pd.Series, float]]:
+        """Calculate the mean squared prediction error of the gaps in the
+        pre-treatment period (time periods strictly before `treatment_time`)
+        and in the post-treatment period (`treatment_time` and later).
+
+        Parameters
+        ----------
+        gaps : pandas.DataFrame | pandas.Series
+            Gaps indexed by time period, one column per unit
+        treatment_time : int
+            The first time period in which the treatment is in effect
+
+        Returns
+        -------
+        tuple[pandas.Series | float, pandas.Series | float]
+            The pre-treatment MSPE and the post-treatment MSPE, per unit if
+            `gaps` is a pandas.DataFrame.
+
+        :meta private:
+        """
+        pre_mspe = gaps.loc[gaps.index < treatment_time].pow(2).mean(axis=0)
+        post_mspe = gaps.loc[gaps.index >= treatment_time].pow(2).mean(axis=0)
+        return pre_mspe, post_mspe
+
     def gaps_plot(
         self,
         time_period: Optional[IsinArg_t] = None,
@@ -275,10 +302,11 @@ class PlaceboTest:
         grid : bool, optional
             Whether or not to plot a grid, by default True
         treatment_time : int, optional
-            If supplied, plot a vertical line at the time period that the
-            treatment time occurred, by default None
+            The first time period in which the treatment is in effect. If
+            supplied, plot a vertical line at this time period, by default None
         mspe_threshold : float, optional
-            Remove any non-treated units whose MSPE pre-treatment is :math:`>`
+            Remove any non-treated units whose MSPE pre-treatment (the time
+            periods strictly before `treatment_time`) is :math:`>`
             mspe_threshold :math:`\\times` the MSPE of the treated unit pre-treatment.
             This serves to exclude any non-treated units whose synthetic control
             had a poor pre-treatment match to the actual relative to how the
@@ -300,8 +328,8 @@ class PlaceboTest:
         if mspe_threshold:
             if not treatment_time:
                 raise ValueError("Need `treatment_time` to use `mspe_threshold`.")
-            pre_mspe = gaps.loc[:treatment_time].pow(2).sum(axis=0)
-            pre_mspe_treated = self.treated_gap.loc[:treatment_time].pow(2).sum(axis=0)
+            pre_mspe, _ = self._pre_post_mspe(gaps, treatment_time)
+            pre_mspe_treated, _ = self._pre_post_mspe(self.treated_gap, treatment_time)
             keep = pre_mspe[pre_mspe < mspe_threshold * pre_mspe_treated].index
             placebo_gaps = gaps[gaps.index.isin(time_period)][keep]
         else:
@@ -319,10 +347,17 @@ class PlaceboTest:
         exact hypothesis test for no effect of treatment null, see also
         section 2.2. of :cite:`fp2018`.
 
+        The p-value is the proportion of all units (the treated unit and
+        the placebo units) whose ratio of post-treatment MSPE to
+        pre-treatment MSPE is at least that of the treated unit, so it is
+        at least 1 / (number of units).
+
         Parameters
         ----------
         treatment_time : int
-            The time period that the treatment time occurred
+            The first time period in which the treatment is in effect. The
+            time periods strictly before it form the pre-treatment period and
+            it and the time periods after it form the post-treatment period.
 
         Returns
         -------
@@ -333,19 +368,21 @@ class PlaceboTest:
         ------
         ValueError
             if no placebo test has been run yet
+        ValueError
+            if there are no time periods before `treatment_time` or none
+            from `treatment_time` on.
         """
         if self.gaps is None or self.treated_gap is None:
             raise ValueError("Run a placebo test first.")
+        if not (self.gaps.index < treatment_time).any():
+            raise ValueError("No time periods before `treatment_time`.")
+        if not (self.gaps.index >= treatment_time).any():
+            raise ValueError("No time periods from `treatment_time` on.")
 
         all_ = pd.concat([self.gaps, self.treated_gap], axis=1)
 
-        denom = all_.loc[:treatment_time].pow(2).sum(axis=0)
-        num = all_.loc[treatment_time:].pow(2).sum(axis=0)
-
-        t, _ = self.gaps.shape
-        t0, _ = self.gaps.loc[:treatment_time].shape
-
-        rmspe = (num / (t - t0)) / (denom / t0)
-        return sum(
-            rmspe.drop(index=self.treated_gap.name) >= rmspe.loc[self.treated_gap.name]
-        ) / len(rmspe)
+        pre_mspe, post_mspe = self._pre_post_mspe(all_, treatment_time)
+        mspe_ratio = post_mspe / pre_mspe
+        return sum(mspe_ratio >= mspe_ratio.loc[self.treated_gap.name]) / len(
+            mspe_ratio
+        )
