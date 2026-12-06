@@ -153,7 +153,9 @@ class TestSynthBasque(unittest.TestCase):
             ],
         )
         self.treatment_time = 1975
-        self.pvalue = 0.16666666666666666
+        # Basque Country has the 4th largest post/pre MSPE ratio of the 18
+        # units (17 placebos and the treated unit) giving p = 4/18
+        self.pvalue = 0.2222222222222222
         self.att = {"att": -0.6995647842110987, "se": 0.07078092130438395}
         self.att_time_period = range(1975, 1998)
         self.mspe = 0.008864544955047298
