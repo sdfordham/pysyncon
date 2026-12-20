@@ -50,6 +50,10 @@ These are pinned in the parity job ([`.github/workflows/parity.yml`](.github/wor
 Even with these versions, results on other hardware may still differ
 slightly, as the underlying BLAS libraries dispatch on the CPU.
 
+## Contributing
+
+Contributions are welcome with or without AI assistance. An `AGENTS.md` file is included with contribution requirements, please make sure your harness of choice is reading from there. Any contributions not following the coding standards outlined there will be rejected.
+
 ## Citation
 
 If you use this package in your research, you can cite it as below.
