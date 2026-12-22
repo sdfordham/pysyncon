@@ -1,4 +1,6 @@
 from __future__ import annotations
+import warnings
+from statistics import mean
 from typing import Any, Optional, Literal, Sequence
 from abc import ABCMeta, abstractmethod
 
@@ -7,6 +9,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from scipy.optimize import minimize, Bounds, LinearConstraint
 
+from ._statistics import _std
 from .dataprep import Dataprep, IsinArg_t
 
 
@@ -138,9 +141,11 @@ class BaseSynth(metaclass=ABCMeta):
 
         :meta private:
         """
-        ts_synthetic = self._synthetic(Z0=Z0)
-        ts_gap = Z1 - ts_synthetic
-        return ts_gap
+        return self._path_and_gaps(Z0, Z1)[1]
+
+    def _path_and_gaps(self, Z0, Z1):
+        synthetic = self._synthetic(Z0=Z0)
+        return synthetic, Z1 - synthetic
 
     def gaps_plot(
         self,
@@ -201,7 +206,9 @@ class BaseSynth(metaclass=ABCMeta):
         plt.grid(grid)
         plt.show()
 
-    def weights(self, round: int = 3, threshold: Optional[float] = None) -> pd.Series:
+    def weights(
+        self, round: Optional[int] = 3, threshold: Optional[float] = None
+    ) -> pd.Series:
         """Return a ``pandas.Series`` of the weights for each control unit.
 
         Parameters
@@ -215,7 +222,7 @@ class BaseSynth(metaclass=ABCMeta):
         Returns
         -------
         pandas.Series
-            The weights computed
+            The weights computed. Pass round=None for unrounded values.
 
         Raises
         ------
@@ -233,7 +240,7 @@ class BaseSynth(metaclass=ABCMeta):
         weights_ser = (
             weights_ser[weights_ser >= threshold] if threshold else weights_ser
         )
-        return weights_ser.round(round)
+        return weights_ser if round is None else weights_ser.round(round)
 
     def summary(
         self,
@@ -327,15 +334,20 @@ class BaseSynth(metaclass=ABCMeta):
             raise ValueError("No weight matrix available; fit data first.")
         if self.dataprep is not None:
             Z0, Z1 = self.dataprep.make_outcome_mats(time_period=time_period)
-            gaps = self._gaps(Z0=Z0, Z1=Z1)
-        if Z0 is not None and Z1 is not None:
-            gaps = self._gaps(Z0=Z0.loc[time_period, :], Z1=Z1.loc[time_period])
-        else:
+        if Z0 is None or Z1 is None:
             raise ValueError("dataprep must be set or (Z0, Z1) must be set for att.")
-        att = np.mean(gaps)
-        se = np.std(gaps, ddof=1) / np.sqrt(len(time_period))
+        gaps = self._gaps(Z0=Z0.loc[time_period, :], Z1=Z1.loc[time_period])
+        return self._att_from_gaps(gaps)
 
-        return {"att": att.item(), "se": se.item()}
+    @staticmethod
+    def _att_from_gaps(gaps):
+        # A finite average can have an overflowing intermediate sum.
+        valid = gaps.dropna()
+        att = mean(map(float, valid)) if len(valid) else np.nan
+        return {
+            "att": att,
+            "se": _std(valid, divisor=np.sqrt(len(gaps))),
+        }
 
     def mspe(
         self, Z0: Optional[pd.DataFrame] = None, Z1: Optional[pd.Series] = None
@@ -469,6 +481,7 @@ class VanillaOptimMixin:
         X1: np.ndarray,
         qp_method: Literal["SLSQP"] = "SLSQP",
         qp_options: dict = {"maxiter": 1000},
+        warning_context: Optional[str] = None,
     ) -> tuple[np.ndarray, float]:
         """Solves the inner part of the quadratic minimization problem for a
         given V matrix (see Abadie and Gardeazabal :cite:`basque2003`).
@@ -488,6 +501,8 @@ class VanillaOptimMixin:
             , by default "SLSQP"
         qp_options : dict, optional
             Options for scipy minimize, by default {"maxiter": 1000}
+        warning_context : str, optional
+            Identify a search trial or final solve in nonconvergence warnings.
 
         Returns
         -------
@@ -516,5 +531,12 @@ class VanillaOptimMixin:
             method=qp_method,
             options=qp_options,
         )
+        if not res.get("success", True):
+            context = f" ({warning_context})" if warning_context else ""
+            warnings.warn(
+                f"Donor-weight optimization{context} did not converge: {res.get('message')}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         W, loss_W = res["x"], res["fun"]
         return W, loss_W.item()

@@ -91,6 +91,15 @@ class Dataprep:
         one of "mean", "std", "median", "sum", "count", "max", "min" or "var".
     """
 
+    _DESIGN_FIELDS = {
+        "controls_identifier",
+        "predictors",
+        "predictors_op",
+        "special_predictors",
+        "time_predictors_prior",
+        "time_optimize_ssr",
+    }
+
     def __init__(
         self,
         foo: pd.DataFrame,
