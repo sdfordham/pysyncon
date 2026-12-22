@@ -3,14 +3,14 @@ from copy import deepcopy
 from unittest.mock import patch
 
 import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from pysyncon import Dataprep, Synth
-from pysyncon.sensitivity import run_sensitivity
+from pysyncon import AugSynth, Dataprep, PenalizedSynth, RobustSynth, Synth
+from pysyncon.sensitivity import SensitivityTest
+
+matplotlib.use("Agg")
 
 
 class TestSensitivityValidation(unittest.TestCase):
@@ -52,7 +52,76 @@ class TestSensitivityValidation(unittest.TestCase):
             validation_windows=[range(5, 9)],
         )
         args.update(kwargs)
-        return run_sensitivity(**args)
+        result = SensitivityTest(args.pop("estimator", Synth))
+        result.fit(**args)
+        return result
+
+    def test_holdout_cannot_affect_fitted_weights_for_any_estimator(self):
+        altered = self.data.copy()
+        altered.loc[altered.time >= 5, "x"] *= 1000
+        altered.loc[altered.time >= 5, "y"] += 100 * altered.unit
+        for estimator, options in [
+            (Synth, {}),
+            (PenalizedSynth, {"lambda_": 0.45}),
+            (AugSynth, {"lambda_": 0.2}),
+            (RobustSynth, {"lambda_": 0.2, "sv_count": 2}),
+        ]:
+            with self.subTest(estimator=estimator):
+                original = self.study(estimator=estimator, fit_options=options)
+                changed = self.study(
+                    estimator=estimator, fit_options=options, data=altered
+                )
+                self.assertEqual(
+                    len(original.validation_weights), 3, original.validation.message
+                )
+                pd.testing.assert_frame_equal(
+                    original.validation_weights, changed.validation_weights
+                )
+                fit = original.validation_fits["baseline"]["fold_1"]
+                self.assertEqual(fit.dataprep.foo.time.max(), 4)
+                panel = self.data.pivot(index="time", columns="unit", values="y")
+                expected = panel.loc[5:8, 0] - panel.loc[5:8, [1, 2, 3]] @ fit.W
+                np.testing.assert_allclose(
+                    original.validation_paths.gap, expected, atol=1e-10
+                )
+                self.assertAlmostEqual(
+                    original.validation.rmse[0], np.sqrt(np.mean(expected**2))
+                )
+                self.assertNotAlmostEqual(
+                    original.validation.rmse[0], changed.validation.rmse[0]
+                )
+                full = self.study(
+                    estimator=estimator, fit_options=options, validation_windows=None
+                )
+                pd.testing.assert_frame_equal(original.weights, full.weights)
+                self.assertFalse(full.weights.empty)
+
+    def test_robust_fold_matches_rank_two_ridge_on_training_donors(self):
+        study = self.study(
+            estimator=RobustSynth, fit_options={"lambda_": 0.2, "sv_count": 2}
+        )
+        panel = self.data.pivot(index="time", columns="unit", values="y").loc[:4]
+        u, s, vt = np.linalg.svd(panel[[1, 2, 3]].values, full_matrices=False)
+        # Ridge shrinks the retained singular directions by s / (s² + lambda).
+        shrink = s[:2] / (s[:2] ** 2 + 0.2)
+        expected = vt[:2].T @ (shrink * (u[:, :2].T @ panel[0].values))
+        np.testing.assert_allclose(
+            study.validation_weights.weight, expected, atol=1e-10
+        )
+
+    def test_augmented_fold_matches_native_weights_before_bias_diagnostics(self):
+        study = self.study(estimator=AugSynth, fit_options={"lambda_": 0.2})
+        cfg = dict(
+            self.base,
+            time_predictors_prior=range(1, 5),
+            time_optimize_ssr=range(1, 5),
+            special_predictors=[("y", [2, 4], "mean")],
+        )
+        native = AugSynth()
+        native.fit(dataprep=Dataprep(foo=self.data, **cfg), lambda_=0.2)
+        np.testing.assert_allclose(study.validation_weights.weight, native.W)
+        self.assertIsNone(study.validation_fits["baseline"]["fold_1"].bias_est)
+        self.assertIsNotNone(study.fits["baseline"].bias_est)
 
     def test_manual_training_fit_predictions_and_full_refit_agree(self):
         result = self.study()
@@ -285,13 +354,15 @@ class TestSensitivityValidation(unittest.TestCase):
         panel = self.data.pivot(index="time", columns="unit", values="y")
         for number, window in enumerate(windows, 1):
             fold = f"fold_{number}"
-            weights = result.validation_weights.query("fold_id == @fold")
+            weights = result.validation_weights.loc[
+                result.validation_weights.fold_id == fold
+            ]
             self.assertEqual(weights.donor.tolist(), [1, 2, 3])
-            paths = result.validation_paths.query("fold_id == @fold")
+            paths = result.validation_paths.loc[result.validation_paths.fold_id == fold]
             synthetic = panel.loc[window, [1, 2, 3]] @ weights.weight.to_numpy()
             np.testing.assert_allclose(paths.observed, panel.loc[window, 0])
             np.testing.assert_allclose(paths.gap, panel.loc[window, 0] - synthetic)
-            counts = result.validation.query("fold_id == @fold").iloc[0]
+            counts = result.validation.loc[result.validation.fold_id == fold].iloc[0]
             self.assertEqual(counts.n_train, window[0] - 1)
         score = result.summary.validation_rmse[0]
         for limit, passed in ((score, True), (np.nextafter(score, 0), False)):

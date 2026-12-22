@@ -1,5 +1,6 @@
 from __future__ import annotations
 import warnings
+from statistics import mean
 from typing import Any, Optional, Literal, Sequence
 from abc import ABCMeta, abstractmethod
 
@@ -8,6 +9,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from scipy.optimize import minimize, Bounds, LinearConstraint
 
+from ._statistics import _std
 from .dataprep import Dataprep, IsinArg_t
 
 
@@ -202,7 +204,9 @@ class BaseSynth(metaclass=ABCMeta):
         plt.grid(grid)
         plt.show()
 
-    def weights(self, round: int = 3, threshold: Optional[float] = None) -> pd.Series:
+    def weights(
+        self, round: Optional[int] = 3, threshold: Optional[float] = None
+    ) -> pd.Series:
         """Return a ``pandas.Series`` of the weights for each control unit.
 
         Parameters
@@ -216,7 +220,7 @@ class BaseSynth(metaclass=ABCMeta):
         Returns
         -------
         pandas.Series
-            The weights computed
+            The weights computed. Pass round=None for unrounded values.
 
         Raises
         ------
@@ -234,7 +238,7 @@ class BaseSynth(metaclass=ABCMeta):
         weights_ser = (
             weights_ser[weights_ser >= threshold] if threshold else weights_ser
         )
-        return weights_ser.round(round)
+        return weights_ser if round is None else weights_ser.round(round)
 
     def summary(
         self,
@@ -328,15 +332,16 @@ class BaseSynth(metaclass=ABCMeta):
             raise ValueError("No weight matrix available; fit data first.")
         if self.dataprep is not None:
             Z0, Z1 = self.dataprep.make_outcome_mats(time_period=time_period)
-            gaps = self._gaps(Z0=Z0, Z1=Z1)
-        if Z0 is not None and Z1 is not None:
-            gaps = self._gaps(Z0=Z0.loc[time_period, :], Z1=Z1.loc[time_period])
-        else:
+        if Z0 is None or Z1 is None:
             raise ValueError("dataprep must be set or (Z0, Z1) must be set for att.")
-        att = np.mean(gaps)
-        se = np.std(gaps, ddof=1) / np.sqrt(len(time_period))
-
-        return {"att": att.item(), "se": se.item()}
+        gaps = self._gaps(Z0=Z0.loc[time_period, :], Z1=Z1.loc[time_period])
+        # A finite average can have an overflowing intermediate sum.
+        valid = gaps.dropna()
+        att = mean(map(float, valid)) if len(valid) else np.nan
+        return {
+            "att": att,
+            "se": _std(valid, divisor=np.sqrt(len(gaps))),
+        }
 
     def mspe(
         self, Z0: Optional[pd.DataFrame] = None, Z1: Optional[pd.Series] = None

@@ -1,7 +1,7 @@
 Specification sensitivity
 =========================
 
-``run_sensitivity`` refits classical ``Synth`` for a declared list of designs.
+``SensitivityTest`` refits a synthetic control estimator for a declared list of designs.
 The treated unit, outcome, treatment date and ATT periods stay fixed. Donor
 pools, predictors, predictor aggregation windows and fitting periods can vary.
 Each run uses a fresh ``Dataprep`` and estimator with the same solver settings.
@@ -12,6 +12,25 @@ also ensure that precomputed predictor columns contain no future information
 and declare known treated or contaminated donors in ``excluded_donors``.
 These checks do not establish no spillovers, no anticipation or stability of
 the untreated outcome relationship.
+
+Choosing an estimator
+---------------------
+
+Use ``SensitivityTest()`` for classical Synth. Pass another estimator class
+to the constructor and supply its fit options to ``fit``. For example, pass
+``PenalizedSynth`` with ``fit_options={"lambda_": 0.1}``, ``AugSynth`` with
+``fit_options={"lambda_": 1.0}``, or ``RobustSynth`` with
+``fit_options={"lambda_": 1.0, "sv_count": 2}``. These values illustrate
+the interface. Use settings justified by your study.
+
+AugSynth and RobustSynth require the complete pre-treatment fitting window
+in this comparison. Otherwise their inferred cutoff could differ from the
+study date. RobustSynth fits its low-rank approximation to donor outcomes
+across the full panel, including post-treatment donors. Its policy estimate
+therefore uses more information than a forecast made before treatment.
+RobustSynth ignores matching covariates. PenalizedSynth uses covariates
+and ignores the outcome fitting window when choosing weights. Changing
+an unused input cannot test sensitivity to that input.
 
 Proposition 99 example
 ----------------------
@@ -24,7 +43,7 @@ design choices; it is not a claim that these designs have equal credibility.
 .. code-block:: python
 
     import pandas as pd
-    from pysyncon.sensitivity import run_sensitivity
+    from pysyncon.sensitivity import SensitivityTest
 
     panel = pd.read_csv(
         "https://raw.githubusercontent.com/jgreathouse9/mlsynth/"
@@ -39,7 +58,8 @@ design choices; it is not a claim that these designs have equal credibility.
         time_optimize_ssr=range(1970, 1989),
         special_predictors=[("cigsale", [1975, 1980, 1988], "mean")],
     )
-    result = run_sensitivity(
+    result = SensitivityTest()
+    result.fit(
         data=panel, base_dataprep=base,
         specifications=[
             {"name": "baseline"},
@@ -59,10 +79,10 @@ Reading the results
 pre-treatment period for every design, while ``fit_rmse`` uses its fitting
 window. ATT is the unweighted mean gap over the specified common ATT periods.
 Every finite fit contributes its full counterfactual trajectory, unrounded
-donor weights and predictor weights. ``registry`` retains merged input designs,
+donor weights and any reported predictor weights. ``registry`` retains merged input designs,
 ``baseline`` retains the original baseline, and ``metadata`` holds the common
-periods, exclusions and resolved optimizer settings. ``fits`` retains estimators
-and their outer optimization results. An unchanged baseline is inserted if absent.
+periods, exclusions and supplied fit options. ``fits`` retains estimators
+and any available optimization results. An unchanged baseline is inserted if absent.
 The common trajectory uses the treated unit's observed periods; additional periods
 from unrelated units do not expand it. A package version is ``None`` when its
 distribution metadata is unavailable, as can happen in an uninstalled checkout.
@@ -89,18 +109,18 @@ the range, median, sample standard deviation and sign shares among finite
 estimates, including fits with warnings. Sign shares describe the registered
 designs; they are not probabilities of a causal effect. Estimate dispersion
 is not a confidence interval. This varies designs for the original treated
-unit and is separate from placebo inference. Other estimators are outside
-this interface.
+unit and is separate from placebo inference.
 
 Check pre-treatment prediction
 ------------------------------
 
 To compare how well the same designs predict outcomes they have not fitted,
-declare held-out pre-treatment windows in the original call:
+declare held-out pre-treatment windows in the original call.
 
 .. code-block:: python
 
-    result = run_sensitivity(
+    result = SensitivityTest()
+    result.fit(
         data=panel, base_dataprep=base,
         specifications=[
             {"name": "baseline"},
@@ -120,7 +140,9 @@ standard. Declare any cutoff before inspecting estimates. ``validation_pass``
 flags the declared predictive criterion; every attempted design remains in the
 tables and figures. Passing does not certify convergence or causal identification.
 
-For each window, training ends before its first period. Predictor averages,
+For each window, training ends before its first period. AugSynth stops
+after estimating weights, before its post-treatment bias diagnostics.
+RobustSynth decomposes only the training donor matrix for that fold. Predictor averages,
 special predictors, scaling and predictor-weight optimization all use this
 earlier history. Matching windows are intersected with that history; a required
 window with no observations produces a failed fold, with no substitute predictor

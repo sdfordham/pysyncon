@@ -50,6 +50,45 @@ class HoldoutSplitter:
         self.holdout_len = holdout_len
         self.idx = 0
 
+    @staticmethod
+    def rolling(periods, windows):
+        """Split periods into strictly earlier training data and ordered holdouts.
+
+        Parameters
+        ----------
+        periods : sequence
+            Observed pre-treatment periods.
+        windows : iterable of iterables or None
+            Disjoint sets of periods to hold out.
+
+        Returns
+        -------
+        list
+            Pairs of training and validation periods, or an empty list when disabled.
+        """
+        if windows is None:
+            return []
+        windows = [sorted(w) for w in windows]
+        if not windows:
+            raise ValueError("validation_windows must contain at least one window.")
+        seen = set()
+        for window in windows:
+            if (
+                not window
+                or len(set(window)) != len(window)
+                or not set(window).issubset(periods)
+                or min(window) <= min(periods)
+                or seen.intersection(window)
+            ):
+                raise ValueError(
+                    "validation_windows must be disjoint observed periods with earlier training periods."
+                )
+            seen.update(window)
+        return [
+            ([t for t in periods if t < w[0]], w)
+            for w in sorted(windows, key=lambda w: w[0])
+        ]
+
     def __iter__(self):
         self.idx = 0
         return self

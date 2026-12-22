@@ -87,6 +87,18 @@ class AugSynth(BaseSynth, VanillaOptimMixin):
             :class:`Dataprep` object (`use_covariates=False` or
             `dataprep.predictors` is empty).
         """
+        self._fit(dataprep, lambda_, use_covariates, residualize, weights_only=False)
+
+    def _fit(
+        self,
+        dataprep: Dataprep,
+        lambda_: Optional[float] = None,
+        use_covariates: bool = True,
+        residualize: bool = False,
+        *,
+        weights_only: bool,
+    ) -> None:
+        # Forecasting folds cannot supply the future outcomes needed for bias diagnostics.
         if (
             isinstance(dataprep.treatment_identifier, (list, tuple))
             and len(dataprep.treatment_identifier) > 1
@@ -101,13 +113,13 @@ class AugSynth(BaseSynth, VanillaOptimMixin):
         is_pre = dataprep.foo[dataprep.time_variable].isin(dataprep.time_optimize_ssr)
         pre_periods = sorted(set(dataprep.foo.loc[is_pre, dataprep.time_variable]))
         post_periods = sorted(set(dataprep.foo.loc[~is_pre, dataprep.time_variable]))
-        if not post_periods:
+        if not post_periods and not weights_only:
             raise ValueError(
                 "No post-treatment time periods found in "
                 f"`dataprep.foo[{dataprep.time_variable}]`."
             )
-        t_int = min(post_periods)
-        if pre_periods != [t for t in times if t < t_int]:
+        t_int = min(post_periods) if post_periods else None
+        if post_periods and pre_periods != [t for t in times if t < t_int]:
             raise ValueError(
                 "`time_optimize_ssr` must be exactly the pre-treatment time "
                 "periods for AugSynth (all time-periods less than the "
@@ -200,6 +212,9 @@ class AugSynth(BaseSynth, VanillaOptimMixin):
                 @ Z0_c.to_numpy()
             )
             self.W = self.W + cov_w
+
+        if weights_only:
+            return
 
         # Outcome model (`ridge_mhat`): ridge regression of the post-treatment
         # control outcomes on the design matrix. It is used to estimate the
