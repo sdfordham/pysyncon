@@ -3,14 +3,14 @@ import warnings
 from unittest.mock import patch
 
 import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from pysyncon import Dataprep, Synth, AugSynth
-from pysyncon.sensitivity import run_sensitivity
+from pysyncon import AugSynth, Dataprep, PenalizedSynth, RobustSynth, Synth
+from pysyncon.sensitivity import SensitivityTest
+
+matplotlib.use("Agg")
 
 
 class TestSensitivity(unittest.TestCase):
@@ -53,7 +53,68 @@ class TestSensitivity(unittest.TestCase):
             att_periods=[7, 8, 9, 10],
         )
         args.update(kwargs)
-        return run_sensitivity(**args)
+        result = SensitivityTest(args.pop("estimator", Synth))
+        result.fit(**args)
+        return result
+
+    def test_native_estimators_match_direct_fits(self):
+        for estimator, options in [
+            (Synth, {}),
+            (PenalizedSynth, {"lambda_": 0.45}),
+            (AugSynth, {"lambda_": 0.2}),
+            (RobustSynth, {"lambda_": 0.2, "sv_count": 2}),
+        ]:
+            with self.subTest(estimator=estimator):
+                fit = estimator()
+                fit.fit(dataprep=Dataprep(foo=self.data, **self.base), **options)
+                study = self.run_study(estimator=estimator, fit_options=options)
+                self.assertTrue(study.failures.empty, study.failures)
+                np.testing.assert_allclose(study.weights.weight, fit.W)
+                panel = self.data.pivot(index="year", columns="unit", values="outcome")
+                expected = panel[1] - panel[[2, 3, 4]] @ fit.W
+                np.testing.assert_allclose(study.paths.gap, expected, atol=1e-10)
+                self.assertAlmostEqual(study.summary.att[0], expected.loc[7:].mean())
+                self.assertEqual(study.predictor_weights.empty, estimator is not Synth)
+
+    def test_custom_estimator_methods_are_used(self):
+        class Shifted(Synth):
+            def _synthetic(self, Z0):
+                return super()._synthetic(Z0) + 1
+
+            def att(self, time_period):
+                return {"att": 42.0}
+
+        reference = self.run_study()
+        result = self.run_study(estimator=Shifted)
+        np.testing.assert_allclose(
+            result.paths.synthetic, reference.paths.synthetic + 1
+        )
+        np.testing.assert_allclose(result.paths.gap, reference.paths.gap - 1)
+        self.assertEqual(result.summary.att[0], 42.0)
+
+    def test_incompatible_windows_do_not_change_the_policy_date(self):
+        for estimator in [RobustSynth, AugSynth]:
+            study = self.run_study(
+                [{"name": "short", "time_optimize_ssr": [1, 2, 3]}],
+                estimator=estimator,
+                fit_options={
+                    "lambda_": 1,
+                    **({"sv_count": 1} if estimator is RobustSynth else {}),
+                },
+            )
+            self.assertEqual(study.failures.spec_id.tolist(), ["short"])
+            self.assertIn("full pre-treatment", study.failures.message[0])
+
+    def test_native_att_handles_finite_standard_error_when_sd_overflows(self):
+        model = Synth()
+        model.W = np.array([1.0])
+        result = model.att(
+            [0, 1],
+            Z0=pd.DataFrame({"donor": [0.0, 0.0]}),
+            Z1=pd.Series([1.7e308, -1.7e308]),
+        )
+        self.assertEqual(result["att"], 0)
+        self.assertAlmostEqual(result["se"] / 1e308, 1.7)
 
     def test_extreme_post_gaps_keep_finite_att(self):
         cases = [
@@ -88,7 +149,7 @@ class TestSensitivity(unittest.TestCase):
         self.assertTrue(np.isfinite(result.summary.fit_rmse[0]))
 
     def test_rms_scales_and_summary_guard(self):
-        from pysyncon.sensitivity import _rms
+        from pysyncon._statistics import _rms
 
         for scale in [0.0, np.nextafter(0.0, 1.0), 1e-200, 1e200, 1e308]:
             with self.subTest(scale=scale):
@@ -212,7 +273,7 @@ class TestSensitivity(unittest.TestCase):
             dict(att_periods=[7, 7]),
             dict(att_periods=[6, 7]),
             dict(att_periods=[99]),
-            dict(estimator=AugSynth),
+            dict(estimator=object),
             dict(fit_options={"X0": None}),
         ]:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
