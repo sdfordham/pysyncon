@@ -5,7 +5,6 @@ from __future__ import annotations
 import warnings
 from contextlib import contextmanager
 from copy import deepcopy
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Iterable, Optional
 
 import matplotlib.pyplot as plt
@@ -21,16 +20,9 @@ from .robust import RobustSynth
 from .synth import Synth
 
 
-def _package_version(name):
-    try:
-        return version(name)
-    except PackageNotFoundError:
-        return None
-
-
 @contextmanager
-def _distinct_warnings():
-    """Collect each distinct warning once.
+def _attempt(row, messages, *key):
+    """Record a failed attempt or a successful estimate with distinct warnings.
 
     A solver can repeat one warning at every objective evaluation, so keeping
     every instance grows with the length of the search.
@@ -43,7 +35,15 @@ def _distinct_warnings():
     with warnings.catch_warnings():
         warnings.simplefilter("always")
         warnings.showwarning = record
-        yield seen
+        try:
+            yield
+        except Exception as exc:
+            row.update(
+                status="failed", exception_type=type(exc).__name__, message=str(exc)
+            )
+        else:
+            row["status"] = "warning" if seen else "ok"
+        messages.extend((*key, k, msg) for k, msg in seen)
 
 
 def _periods(values, available, name, treatment_time=None):
@@ -67,8 +67,8 @@ class SensitivityTest:
 
     Notes
     -----
-    Call fit before querying summary, paths, weights, predictor_weights,
-    failures, warnings, registry, baseline, metadata and native fits.
+    Call fit before reading summary, paths, warnings and metadata.
+    Use get_fit to inspect a fitted estimator and its unrounded weights.
     """
 
     def __init__(self, estimator=Synth):
@@ -160,9 +160,8 @@ class SensitivityTest:
             }
             for spec in specs
         }
-        self.registry = registry
-        self.baseline = baseline
         self.metadata = dict(
+            designs=registry,
             periods=available,
             treatment_time=treatment_time,
             att_periods=post,
@@ -170,14 +169,11 @@ class SensitivityTest:
             fit_options=options,
             excluded_donors=excluded,
             estimator=f"{self.estimator.__module__}.{self.estimator.__name__}",
-            versions={
-                name: _package_version(name)
-                for name in ("pysyncon", "numpy", "pandas", "scipy")
-            },
         )
-        self._estimate(data, specs, available)
+        self._run(data, specs)
 
-    def _prepare_design(self, spec, cfg, available, row=None):
+    def _prepare_design(self, spec, cfg):
+        available = self.metadata["periods"]
         treatment_time = self.metadata["treatment_time"]
         excluded = self.metadata["excluded_donors"]
         options = self.metadata["fit_options"]
@@ -194,8 +190,6 @@ class SensitivityTest:
                 "custom_V requires fixed predictors and special_predictors."
             )
         donors = list(cfg["controls_identifier"])
-        if row is not None:
-            row["n_donors"] = len(donors)
         if not donors or len(set(donors)) != len(donors):
             raise ValueError("Donor pool must be nonempty and unique.")
         if set(donors).intersection(excluded):
@@ -219,20 +213,36 @@ class SensitivityTest:
                     "This estimator requires the full pre-treatment history."
                 )
             cfg["time_optimize_ssr"] = self.metadata["pre_periods"].copy()
-        return cfg
 
-    def _fit_design(self, data, cfg, periods):
+    def get_fit(self, spec_id="baseline"):
+        """Return the native model for an estimated design.
+
+        Parameters
+        ----------
+        spec_id : str
+            Registered design name.
+
+        Returns
+        -------
+        BaseSynth
+            The fitted estimator. Use weights(round=None) for full precision.
+
+        Raises
+        ------
+        KeyError
+            If no model is available for the requested fit.
+        """
+        return self._fits[spec_id]
+
+    def _fit_design(self, data, cfg):
         # Unrelated units may have extra years that a full-panel estimator would use.
         unit, time = cfg["unit_variable"], cfg["time_variable"]
         ids = list(cfg["controls_identifier"])
         treated = cfg["treatment_identifier"]
         ids.extend(treated if isinstance(treated, (list, tuple)) else [treated])
-        dp = Dataprep(
-            foo=data.loc[
-                data[unit].isin(ids) & data[time].isin(self.metadata["periods"])
-            ].copy(),
-            **cfg,
-        )
+        periods = self.metadata["periods"]
+        panel = data.loc[data[unit].isin(ids) & data[time].isin(periods)]
+        dp = Dataprep(foo=panel.copy(), **cfg)
         options = deepcopy(self.metadata["fit_options"])
         model = self.estimator()
         if isinstance(model, (Synth, PenalizedSynth)):
@@ -241,38 +251,55 @@ class SensitivityTest:
                 raise ValueError("Matching predictors must be nonempty and finite.")
             if (pd.concat([X0, X1], axis=1).std(axis=1) == 0).any():
                 raise ValueError("Matching predictors must vary across units.")
-        outcomes = self._outcomes(dp, periods)
-        model.fit(dataprep=dp, **options)
-        weights = model.weights(round=None)
-        if not np.isfinite(weights).all():
-            raise ValueError("Estimator returned nonfinite weights.")
-        return model, weights, outcomes
-
-    @staticmethod
-    def _outcomes(dp, periods):
         Z0, Z1 = dp.make_outcome_mats(time_period=periods)
         Z0, Z1 = Z0.reindex(periods), Z1.reindex(periods)
+        self._check_outcomes(Z0, Z1)
+        model.fit(dataprep=dp, **options)
+        if not np.isfinite(model.weights(round=None)).all() or (
+            getattr(model, "V", None) is not None and not np.isfinite(model.V).all()
+        ):
+            raise ValueError("Estimator returned nonfinite weights.")
+        return model, Z0, Z1
+
+    @staticmethod
+    def _check_outcomes(Z0, Z1):
         if not np.isfinite(np.column_stack([Z0, Z1])).all():
             raise ValueError(
                 "All common trajectory periods require finite observed outcomes."
             )
-        return Z0, Z1
 
     @staticmethod
-    def _trajectory(model, outcomes):
-        Z0, observed = outcomes
-        synthetic = model._synthetic(Z0=Z0)
-        gap = model._gaps(Z0=Z0, Z1=observed)
+    def _trajectory(model, Z0, observed):
+        # Custom estimators may define gaps differently from BaseSynth.
+        if type(model)._gaps is BaseSynth._gaps:
+            synthetic, gap = model._path_and_gaps(Z0, observed)
+        else:
+            synthetic = model._synthetic(Z0=Z0)
+            gap = model._gaps(Z0=Z0, Z1=observed)
         if not np.isfinite(gap).all() or not np.isfinite(synthetic).all():
             raise ValueError("Estimator returned a nonfinite trajectory.")
         return pd.DataFrame(
             dict(time=observed.index, observed=observed, synthetic=synthetic, gap=gap)
         )
 
-    def _estimate(self, data, specs, available):
-        pre, post = self.metadata["pre_periods"], self.metadata["att_periods"]
-        rows, paths, weights, failures, predictors, messages = [], [], [], [], [], []
-        self.fits = {}
+    def _policy_stats(self, model, gap):
+        post = self.metadata["att_periods"]
+        if type(model).att is BaseSynth.att and type(model)._gaps is BaseSynth._gaps:
+            att = model._att_from_gaps(gap.loc[post])["att"]
+        else:
+            att = model.att(time_period=post)["att"]
+        stats = dict(
+            att=att,
+            pre_rmse=_rms(gap.loc[self.metadata["pre_periods"]]),
+            fit_rmse=_rms(gap.loc[model.dataprep.time_optimize_ssr]),
+        )
+        if not all(np.isfinite(x) for x in stats.values()):
+            raise ValueError("Estimator returned nonfinite summary statistics.")
+        return stats
+
+    def _run(self, data, specs):
+        rows, paths, messages = [], [], []
+        self._fits = {}
         for spec in specs:
             name = spec["name"]
             row = dict(
@@ -282,50 +309,24 @@ class SensitivityTest:
                 fit_rmse=np.nan,
                 n_donors=np.nan,
                 status="failed",
+                exception_type=None,
+                message=None,
             )
-            with _distinct_warnings() as caught:
-                try:
-                    cfg = self._prepare_design(
-                        spec, deepcopy(self.registry[name]), available, row
-                    )
-                    model, w, outcomes = self._fit_design(data, cfg, available)
-                    path = self._trajectory(model, outcomes)
-                    stats = dict(
-                        att=model.att(time_period=post)["att"],
-                        pre_rmse=_rms(path.gap.loc[pre]),
-                        fit_rmse=_rms(path.gap.loc[cfg["time_optimize_ssr"]]),
-                    )
-                    if not all(np.isfinite(x) for x in stats.values()):
-                        raise ValueError(
-                            "Estimator returned nonfinite summary statistics."
-                        )
-                    if getattr(model, "V", None) is not None:
-                        if not np.isfinite(model.V).all():
-                            raise ValueError("Estimator returned nonfinite weights.")
-                        X0, _ = model.dataprep.make_covariate_mats()
-                        predictors.extend(
-                            (name, p, value) for p, value in zip(X0.index, model.V)
-                        )
-                    row.update(**stats, status="warning" if caught else "ok")
-                    self.fits[name] = model
-                    paths.extend(
-                        (name, *r) for r in path.itertuples(index=False, name=None)
-                    )
-                    weights.extend((name, d, value) for d, value in w.items())
-                except Exception as exc:
-                    failures.append((name, type(exc).__name__, str(exc)))
-                messages.extend((name, k, msg) for k, msg in caught)
+            cfg = deepcopy(self.metadata["designs"][name])
+            with _attempt(row, messages, name):
+                row["n_donors"] = len(cfg["controls_identifier"])
+                self._prepare_design(spec, cfg)
+                model, Z0, Z1 = self._fit_design(data, cfg)
+                path = self._trajectory(model, Z0, Z1)
+                row.update(self._policy_stats(model, path.gap))
+                self._fits[name] = model
+                paths.extend(
+                    (name, *r) for r in path.itertuples(index=False, name=None)
+                )
             rows.append(row)
         self.summary = pd.DataFrame(rows)
         self.paths = pd.DataFrame(
             paths, columns=["spec_id", "time", "observed", "synthetic", "gap"]
-        )
-        self.weights = pd.DataFrame(weights, columns=["spec_id", "donor", "weight"])
-        self.failures = pd.DataFrame(
-            failures, columns=["spec_id", "exception_type", "message"]
-        )
-        self.predictor_weights = pd.DataFrame(
-            predictors, columns=["spec_id", "predictor", "weight"]
         )
         self.warnings = pd.DataFrame(
             messages, columns=["spec_id", "warning_type", "message"]
