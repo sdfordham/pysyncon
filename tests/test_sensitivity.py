@@ -68,13 +68,17 @@ class TestSensitivity(unittest.TestCase):
                 fit = estimator()
                 fit.fit(dataprep=Dataprep(foo=self.data, **self.base), **options)
                 study = self.run_study(estimator=estimator, fit_options=options)
-                self.assertTrue(study.failures.empty, study.failures)
-                np.testing.assert_allclose(study.weights.weight, fit.W)
+                self.assertTrue(
+                    study.summary.message.isna().all(), study.summary.message
+                )
+                np.testing.assert_allclose(study.get_fit().weights(round=None), fit.W)
                 panel = self.data.pivot(index="year", columns="unit", values="outcome")
                 expected = panel[1] - panel[[2, 3, 4]] @ fit.W
                 np.testing.assert_allclose(study.paths.gap, expected, atol=1e-10)
                 self.assertAlmostEqual(study.summary.att[0], expected.loc[7:].mean())
-                self.assertEqual(study.predictor_weights.empty, estimator is not Synth)
+                self.assertEqual(
+                    getattr(study.get_fit(), "V", None) is None, estimator is not Synth
+                )
 
     def test_custom_estimator_methods_are_used(self):
         class Shifted(Synth):
@@ -102,8 +106,10 @@ class TestSensitivity(unittest.TestCase):
                     **({"sv_count": 1} if estimator is RobustSynth else {}),
                 },
             )
-            self.assertEqual(study.failures.spec_id.tolist(), ["short"])
-            self.assertIn("full pre-treatment", study.failures.message[0])
+            self.assertEqual(
+                study.summary.query("status == 'failed'").spec_id.tolist(), ["short"]
+            )
+            self.assertIn("full pre-treatment", study.summary.message[1])
 
     def test_native_att_handles_finite_standard_error_when_sd_overflows(self):
         model = Synth()
@@ -130,7 +136,7 @@ class TestSensitivity(unittest.TestCase):
                 data.loc[data.year >= 7, "outcome"] = 0.0
                 data.loc[(data.unit == 1) & (data.year >= 7), "outcome"] = gaps
                 result = self.run_study(data=data)
-                self.assertTrue(result.failures.empty)
+                self.assertTrue(result.summary.message.isna().all())
                 self.assertEqual(result.summary.att[0], expected)
                 self.assertTrue(
                     np.isfinite(result.summary[["att", "pre_rmse", "fit_rmse"]])
@@ -144,7 +150,7 @@ class TestSensitivity(unittest.TestCase):
         self.base["special_predictors"] = []
         self.data.loc[(self.data.unit == 1) & (self.data.year == 1), "outcome"] = 1e200
         result = self.run_study()
-        self.assertTrue(result.failures.empty)
+        self.assertTrue(result.summary.message.isna().all())
         self.assertAlmostEqual(result.summary.pre_rmse[0] / 1e200, 1 / np.sqrt(6))
         self.assertTrue(np.isfinite(result.summary.fit_rmse[0]))
 
@@ -162,7 +168,7 @@ class TestSensitivity(unittest.TestCase):
             result.summary[["att", "pre_rmse", "fit_rmse"]].isna().all().all()
         )
         self.assertTrue(result.paths.empty)
-        self.assertIn("nonfinite summary", result.failures.message[0])
+        self.assertIn("nonfinite summary", result.summary.message[0])
 
     def test_dispersion_uses_finite_estimates_and_stable_statistics(self):
         result = self.run_study()
@@ -199,14 +205,17 @@ class TestSensitivity(unittest.TestCase):
                 dp = Dataprep(foo=self.data, **self.base)
                 model = Synth()
                 model.fit(dp, **options)
-                np.testing.assert_allclose(result.weights.weight, model.W)
+                np.testing.assert_allclose(
+                    result.get_fit().weights(round=None), model.W
+                )
                 self.assertAlmostEqual(
                     result.summary.att[0], model.att(range(7, 11))["att"]
                 )
                 self.assertAlmostEqual(result.summary.fit_rmse[0] ** 2, model.mspe())
                 wide = self.data.pivot(index="year", columns="unit", values="outcome")
                 reconstructed = (
-                    wide[result.weights.donor] @ result.weights.weight.to_numpy()
+                    wide[result.get_fit().weights(round=None).index]
+                    @ result.get_fit().weights(round=None).to_numpy()
                 )
                 np.testing.assert_allclose(result.paths.synthetic, reconstructed)
                 np.testing.assert_allclose(result.paths.gap, wide[1] - reconstructed)
@@ -220,14 +229,18 @@ class TestSensitivity(unittest.TestCase):
             ]
         )
         self.assertEqual(len(result.summary), 4)
-        self.assertEqual(result.failures.spec_id.tolist(), ["bad"])
+        self.assertEqual(
+            result.summary.query("status == 'failed'").spec_id.tolist(), ["bad"]
+        )
         self.assertAlmostEqual(result.summary.att[0], result.summary.att[1])
         np.testing.assert_allclose(
-            result.weights.query("spec_id == 'baseline'").weight,
-            result.weights.query("spec_id == 'reversed'").weight,
+            result.get_fit().W,
+            result.get_fit("reversed").W,
         )
         self.assertEqual(result.summary.iloc[-1].status, "ok")
-        self.assertEqual(result.registry["reversed"]["controls_identifier"], [4, 3, 2])
+        self.assertEqual(
+            result.metadata["designs"]["reversed"]["controls_identifier"], [4, 3, 2]
+        )
         self.assertEqual(self.base["controls_identifier"], [2, 3, 4])
 
     def test_fixed_identity_and_pretreatment_guards(self):
@@ -247,14 +260,16 @@ class TestSensitivity(unittest.TestCase):
         ]
         specs = [{"name": str(i), **override} for i, override in enumerate(overrides)]
         result = self.run_study(specs)
-        self.assertEqual(len(result.failures), len(specs))
+        self.assertEqual((result.summary.status == "failed").sum(), len(specs))
         self.assertEqual(len(result.paths), 10)
 
     def test_contaminated_donors(self):
         result = self.run_study(
             [{"name": "clean", "controls_identifier": [2, 3]}], excluded_donors=[4]
         )
-        self.assertEqual(result.failures.spec_id.tolist(), ["baseline"])
+        self.assertEqual(
+            result.summary.query("status == 'failed'").spec_id.tolist(), ["baseline"]
+        )
         self.assertEqual(result.summary.status.tolist(), ["failed", "ok"])
 
     def test_missing_att_observation_does_not_shorten_period(self):
@@ -283,7 +298,7 @@ class TestSensitivity(unittest.TestCase):
         result = self.run_study(fit_options={"optim_options": {"maxiter": 1}})
         self.assertEqual(result.summary.status.tolist(), ["warning"])
         self.assertTrue(np.isfinite(result.summary.att[0]))
-        self.assertFalse(result.fits["baseline"].optimization_result.success)
+        self.assertFalse(result.get_fit().optimization_result.success)
         self.assertTrue(result.warnings.message.str.contains("did not converge").any())
 
     def test_inner_nonconvergence_is_visible(self):
@@ -304,7 +319,9 @@ class TestSensitivity(unittest.TestCase):
                 )
         self.assertEqual(result.summary.status.tolist(), ["warning"])
         self.assertTrue(result.warnings.message.str.contains("Donor-weight").all())
-        np.testing.assert_array_equal(result.weights.weight, standalone.W)
+        np.testing.assert_array_equal(
+            result.get_fit().weights(round=None), standalone.W
+        )
 
     def test_all_failed_plot_and_dispersion(self):
         result = self.run_study(excluded_donors=[2, 3, 4])
@@ -312,7 +329,7 @@ class TestSensitivity(unittest.TestCase):
         self.assertTrue(np.isnan(result.dispersion()["positive_share"]))
         self.assertEqual(
             result.paths.columns.tolist(),
-            ["spec_id", "time", "observed", "synthetic", "gap"],
+            ["spec_id", "fold_id", "time", "observed", "synthetic", "gap"],
         )
         ax = result.plot()
         self.assertEqual(len(ax.collections), 0)
@@ -350,7 +367,10 @@ class TestSensitivity(unittest.TestCase):
         altered = self.data.copy()
         altered.loc[(altered.unit == 1) & (altered.year >= 7), "outcome"] += 5000
         updated = self.run_study(data=altered)
-        np.testing.assert_array_equal(original.weights.weight, updated.weights.weight)
+        np.testing.assert_array_equal(
+            original.get_fit().weights(round=None),
+            updated.get_fit().weights(round=None),
+        )
         self.assertAlmostEqual(updated.summary.att[0] - original.summary.att[0], 5000)
 
     def test_exclusions_require_a_collection_of_known_unit_ids(self):
@@ -371,23 +391,34 @@ class TestSensitivity(unittest.TestCase):
             ],
             fit_options={"custom_V": [0.9, 0.1]},
         )
-        self.assertEqual(result.failures.spec_id.tolist(), ["predictor", "special"])
-        self.assertTrue(result.failures.message.str.contains("custom_V").all())
+        self.assertEqual(
+            result.summary.query("status == 'failed'").spec_id.tolist(),
+            ["predictor", "special"],
+        )
+        self.assertTrue(result.summary.message.dropna().str.contains("custom_V").all())
         self.assertTrue(np.isfinite(result.summary.att.iloc[[0, 3]]).all())
 
-    def test_source_checkout_without_distribution_metadata_retains_results(self):
-        from importlib.metadata import PackageNotFoundError, version
+    def test_each_model_builds_one_synthetic_path(self):
+        class CountingSynth(Synth):
+            calls = 0
 
-        def source_version(name):
-            if name == "pysyncon":
-                raise PackageNotFoundError(name)
-            return version(name)
+            def _synthetic(self, Z0):
+                self.calls += 1
+                return super()._synthetic(Z0)
 
-        with patch("pysyncon.sensitivity.version", side_effect=source_version):
-            result = self.run_study()
-        self.assertTrue(np.isfinite(result.summary.att[0]))
-        self.assertIsNone(result.metadata["versions"]["pysyncon"])
-        self.assertEqual(result.metadata["versions"]["numpy"], version("numpy"))
+        result = self.run_study(estimator=CountingSynth)
+        self.assertEqual(result.get_fit().calls, 1)
+        self.assertNotIn("versions", result.metadata)
+
+    def test_custom_gap_method_is_respected(self):
+        class Reversed(Synth):
+            def _gaps(self, Z0, Z1):
+                return -super()._gaps(Z0, Z1)
+
+        normal = self.run_study()
+        reversed_fit = self.run_study(estimator=Reversed)
+        np.testing.assert_allclose(reversed_fit.paths.gap, -normal.paths.gap)
+        self.assertAlmostEqual(reversed_fit.summary.att[0], -normal.summary.att[0])
 
     def test_unselected_units_do_not_expand_the_common_trajectory(self):
         original = self.run_study()
@@ -399,15 +430,15 @@ class TestSensitivity(unittest.TestCase):
         extra = pd.DataFrame([dict(unit=1, year=11, outcome=5.0, x=1.0)])
         result = self.run_study(data=pd.concat([self.data, extra], ignore_index=True))
         self.assertEqual(result.summary.status.tolist(), ["failed"])
-        self.assertIn("common trajectory", result.failures.message[0])
+        self.assertIn("common trajectory", result.summary.message[0])
         self.assertTrue(result.paths.empty)
 
     def test_result_is_independent_of_input_mutation(self):
         result = self.run_study()
         self.base["predictors"].append("new")
         self.data.loc[:, "outcome"] = 0
-        self.assertEqual(result.baseline["predictors"], ["x"])
-        self.assertTrue((result.fits["baseline"].dataprep.foo.outcome != 0).any())
+        self.assertEqual(result.metadata["designs"]["baseline"]["predictors"], ["x"])
+        self.assertTrue((result.get_fit().dataprep.foo.outcome != 0).any())
 
     def test_invalid_study_identity_raises_before_fitting(self):
         for kwargs, message in [
@@ -423,7 +454,7 @@ class TestSensitivity(unittest.TestCase):
     def test_baseline_overrides_are_failed_attempts(self):
         result = self.run_study([{"name": "baseline", "time_optimize_ssr": [4, 5, 6]}])
         self.assertEqual(result.summary.status.tolist(), ["failed"])
-        self.assertIn("cannot contain overrides", result.failures.message[0])
+        self.assertIn("cannot contain overrides", result.summary.message[0])
         self.assertTrue(result.paths.empty)
 
     def test_constant_predictors_are_reported_before_solver(self):
@@ -431,7 +462,7 @@ class TestSensitivity(unittest.TestCase):
         data["x"] = 1.0
         result = self.run_study(data=data)
         self.assertEqual(result.summary.status.tolist(), ["failed"])
-        self.assertIn("vary across units", result.failures.message[0])
+        self.assertIn("vary across units", result.summary.message[0])
 
     def test_nonfinite_solver_outputs_never_become_estimates(self):
         fit = Synth.fit
@@ -446,9 +477,10 @@ class TestSensitivity(unittest.TestCase):
                 with patch.object(Synth, "fit", invalid_fit):
                     result = self.run_study()
                 self.assertEqual(result.summary.status.tolist(), ["failed"])
-                self.assertIn(message, result.failures.message[0])
+                self.assertIn(message, result.summary.message[0])
                 self.assertTrue(result.paths.empty)
-                self.assertTrue(result.weights.empty)
+                with self.assertRaises(KeyError):
+                    result.get_fit()
                 self.assertTrue(np.isnan(result.summary.att[0]))
 
     def test_curve_uses_supplied_axes_and_displays_finite_effects(self):
@@ -488,10 +520,12 @@ class TestSensitivity(unittest.TestCase):
         late = result.summary.iloc[1]
         self.assertAlmostEqual(late.fit_rmse, np.sqrt(np.mean(gaps.loc[4:6] ** 2)))
         self.assertNotAlmostEqual(late.fit_rmse, late.pre_rmse)
-        for name, model in result.fits.items():
-            table = result.predictor_weights.query("spec_id == @name")
-            self.assertEqual(table.predictor.tolist(), ["x", "special.1.outcome"])
-            np.testing.assert_array_equal(table.weight, model.V)
+        for name in ("baseline", "late"):
+            model = result.get_fit(name)
+            X0, _ = model.dataprep.make_covariate_mats()
+            self.assertEqual(X0.index.tolist(), ["x", "special.1.outcome"])
+            self.assertEqual(len(model.V), len(X0))
+            self.assertAlmostEqual(sum(model.V), 1.0)
 
     def test_dispersion_and_curve_report_signs_order_and_warnings(self):
         result = self.run_study()
@@ -546,4 +580,4 @@ class TestSensitivity(unittest.TestCase):
         with patch.object(Synth, "fit") as fit:
             result = self.run_study(data=data)
         fit.assert_not_called()
-        self.assertIn("common trajectory", result.failures.message[0])
+        self.assertIn("common trajectory", result.summary.message[0])

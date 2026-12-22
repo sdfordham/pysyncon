@@ -78,14 +78,16 @@ Reading the results
 ``summary`` contains one row per attempt. ``pre_rmse`` uses the same complete
 pre-treatment period for every design, while ``fit_rmse`` uses its fitting
 window. ATT is the unweighted mean gap over the specified common ATT periods.
-Every finite fit contributes its full counterfactual trajectory, unrounded
-donor weights and any reported predictor weights. ``registry`` retains merged input designs,
-``baseline`` retains the original baseline, and ``metadata`` holds the common
-periods, exclusions and supplied fit options. ``fits`` retains estimators
-and any available optimization results. An unchanged baseline is inserted if absent.
-The common trajectory uses the treated unit's observed periods; additional periods
-from unrelated units do not expand it. A package version is ``None`` when its
-distribution metadata is unavailable, as can happen in an uninstalled checkout.
+Use ``paths`` to inspect the observed outcome, synthetic outcome and gap.
+The trajectory uses the treated unit's observed periods. Additional periods
+from unrelated units do not expand it. An unchanged baseline is inserted
+if absent. The original designs are stored in ``metadata["designs"]``
+alongside the study's common settings in ``metadata``.
+
+Use ``result.get_fit()`` for the baseline estimator or pass a design name.
+For example, ``result.get_fit("short_pre").weights(round=None)`` gives
+unrounded donor weights. A fitted Synth also exposes predictor weights
+through ``V`` in the row order of its covariate matrix.
 
 ``excluded_donors`` must be a collection of IDs present in the original panel;
 scalar strings and unknown IDs raise before any fit. With fixed ``custom_V``,
@@ -93,7 +95,7 @@ designs that override ``predictors`` or ``special_predictors`` fail rather than
 reassigning positional predictor weights. Donor and fitting-window changes remain
 available with fixed predictor weights.
 
-Failures retain a row with missing ATT and an exception in ``failures``.
+Failures retain a row with missing ATT and the exception type and message.
 Warnings, including solver nonconvergence, appear in ``warnings`` and mark the
 summary row as ``warning``; their finite estimates remain visible. There is no
 automatic fit-quality cutoff. The default curve shows all attempts and marks
@@ -159,14 +161,16 @@ weight, including when windows have different lengths. A failed fold makes the
 aggregate score unavailable; the runner never averages only successful folds.
 
 ``validation`` has one row per design and fold, with RMSE, training/validation
-counts, status and any exception. ``validation_paths``, ``validation_weights``
-and ``validation_warnings`` preserve predictions, donor weights and diagnostics.
-``n_train`` counts available earlier periods; each design's actual matching
-windows remain in its validation registry.
-``validation_registry[spec_id][fold_id]`` records the effective matching windows,
-including empty windows that fail; ``validation_fits`` preserves native fits
-when available. The original registry and baseline remain accessible. Fold IDs
-follow the chronological order stored in ``metadata['validation_windows']``.
+counts, status and any exception. The ``fold_id`` column of ``paths`` and
+``warnings`` distinguishes ``policy`` from ``fold_1``, ``fold_2`` and so on.
+For example, ``result.paths.query("fold_id == 'policy'")`` selects the full
+policy trajectories. Each validation path contains only held-out periods.
+
+``n_train`` counts available earlier periods. For the actual fitting window
+inspect ``result.get_fit("baseline", "fold_1").dataprep.time_optimize_ssr``.
+A fitted model remains available if the held-out outcomes cannot be scored.
+A failed fit has no model. Fold IDs follow the chronological order stored
+in ``metadata["validation_windows"]``.
 
 ``plot_validation()`` compares the final ATT with pooled validation RMSE, labels
 designs and names attempts lacking either quantity. It draws a declared cutoff

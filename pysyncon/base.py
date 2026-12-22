@@ -141,9 +141,11 @@ class BaseSynth(metaclass=ABCMeta):
 
         :meta private:
         """
-        ts_synthetic = self._synthetic(Z0=Z0)
-        ts_gap = Z1 - ts_synthetic
-        return ts_gap
+        return self._path_and_gaps(Z0, Z1)[1]
+
+    def _path_and_gaps(self, Z0, Z1):
+        synthetic = self._synthetic(Z0=Z0)
+        return synthetic, Z1 - synthetic
 
     def gaps_plot(
         self,
@@ -335,6 +337,10 @@ class BaseSynth(metaclass=ABCMeta):
         if Z0 is None or Z1 is None:
             raise ValueError("dataprep must be set or (Z0, Z1) must be set for att.")
         gaps = self._gaps(Z0=Z0.loc[time_period, :], Z1=Z1.loc[time_period])
+        return self._att_from_gaps(gaps)
+
+    @staticmethod
+    def _att_from_gaps(gaps):
         # A finite average can have an overflowing intermediate sum.
         valid = gaps.dropna()
         att = mean(map(float, valid)) if len(valid) else np.nan

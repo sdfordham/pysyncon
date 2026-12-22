@@ -13,6 +13,10 @@ from pysyncon.sensitivity import SensitivityTest
 matplotlib.use("Agg")
 
 
+def held_out(study):
+    return study.paths.query("fold_id != 'policy'").reset_index(drop=True)
+
+
 class TestSensitivityValidation(unittest.TestCase):
     def setUp(self):
         rng = np.random.default_rng(46)
@@ -72,17 +76,22 @@ class TestSensitivityValidation(unittest.TestCase):
                     estimator=estimator, fit_options=options, data=altered
                 )
                 self.assertEqual(
-                    len(original.validation_weights), 3, original.validation.message
+                    len(original.get_fit(fold_id="fold_1").weights(round=None)),
+                    3,
+                    original.validation.message,
                 )
-                pd.testing.assert_frame_equal(
-                    original.validation_weights, changed.validation_weights
+                pd.testing.assert_series_equal(
+                    original.get_fit(fold_id="fold_1").weights(round=None),
+                    changed.get_fit(fold_id="fold_1").weights(round=None),
                 )
-                fit = original.validation_fits["baseline"]["fold_1"]
+                fit = original.get_fit(fold_id="fold_1")
                 self.assertEqual(fit.dataprep.foo.time.max(), 4)
                 panel = self.data.pivot(index="time", columns="unit", values="y")
                 expected = panel.loc[5:8, 0] - panel.loc[5:8, [1, 2, 3]] @ fit.W
                 np.testing.assert_allclose(
-                    original.validation_paths.gap, expected, atol=1e-10
+                    held_out(original).gap,
+                    expected,
+                    atol=1e-10,
                 )
                 self.assertAlmostEqual(
                     original.validation.rmse[0], np.sqrt(np.mean(expected**2))
@@ -93,8 +102,11 @@ class TestSensitivityValidation(unittest.TestCase):
                 full = self.study(
                     estimator=estimator, fit_options=options, validation_windows=None
                 )
-                pd.testing.assert_frame_equal(original.weights, full.weights)
-                self.assertFalse(full.weights.empty)
+                pd.testing.assert_series_equal(
+                    original.get_fit().weights(round=None),
+                    full.get_fit().weights(round=None),
+                )
+                self.assertFalse(full.get_fit().weights(round=None).empty)
 
     def test_robust_fold_matches_rank_two_ridge_on_training_donors(self):
         study = self.study(
@@ -106,7 +118,7 @@ class TestSensitivityValidation(unittest.TestCase):
         shrink = s[:2] / (s[:2] ** 2 + 0.2)
         expected = vt[:2].T @ (shrink * (u[:, :2].T @ panel[0].values))
         np.testing.assert_allclose(
-            study.validation_weights.weight, expected, atol=1e-10
+            study.get_fit(fold_id="fold_1").weights(round=None), expected, atol=1e-10
         )
 
     def test_augmented_fold_matches_native_weights_before_bias_diagnostics(self):
@@ -119,9 +131,39 @@ class TestSensitivityValidation(unittest.TestCase):
         )
         native = AugSynth()
         native.fit(dataprep=Dataprep(foo=self.data, **cfg), lambda_=0.2)
-        np.testing.assert_allclose(study.validation_weights.weight, native.W)
-        self.assertIsNone(study.validation_fits["baseline"]["fold_1"].bias_est)
-        self.assertIsNotNone(study.fits["baseline"].bias_est)
+        np.testing.assert_allclose(
+            study.get_fit(fold_id="fold_1").weights(round=None), native.W
+        )
+        self.assertIsNone(study.get_fit(fold_id="fold_1").bias_est)
+        self.assertIsNotNone(study.get_fit().bias_est)
+
+    def test_one_path_per_fit_and_one_preparation_per_design(self):
+        class CountingPenalized(PenalizedSynth):
+            calls = 0
+
+            def _synthetic(self, Z0):
+                self.calls += 1
+                return super()._synthetic(Z0)
+
+        study = SensitivityTest(CountingPenalized)
+        with patch.object(
+            study, "_prepare_design", wraps=study._prepare_design
+        ) as prepare:
+            study.fit(
+                self.data,
+                self.base,
+                [],
+                9,
+                range(9, 13),
+                validation_windows=[[5, 6], [7, 8]],
+            )
+        self.assertEqual(prepare.call_count, 1)
+        for fold in ("policy", "fold_1", "fold_2"):
+            self.assertEqual(study.get_fit(fold_id=fold).calls, 1)
+        self.assertEqual(
+            study.paths.groupby("fold_id").size().to_dict(),
+            {"policy": 12, "fold_1": 2, "fold_2": 2},
+        )
 
     def test_manual_training_fit_predictions_and_full_refit_agree(self):
         result = self.study()
@@ -133,20 +175,29 @@ class TestSensitivityValidation(unittest.TestCase):
         )
         native = Synth()
         native.fit(dataprep=Dataprep(foo=self.data[self.data.time < 5], **cfg))
-        np.testing.assert_allclose(result.validation_weights.weight, native.W)
+        np.testing.assert_allclose(
+            result.get_fit(fold_id="fold_1").weights(round=None), native.W
+        )
         panel = self.data.pivot(index="time", columns="unit", values="y")
         expected = panel.loc[5:8, [1, 2, 3]] @ native.W
-        np.testing.assert_allclose(result.validation_paths.synthetic, expected)
+        np.testing.assert_allclose(
+            held_out(result).synthetic,
+            expected,
+        )
         score = np.sqrt(np.mean((panel.loc[5:8, 0] - expected) ** 2))
         self.assertAlmostEqual(result.validation.rmse[0], score)
         self.assertAlmostEqual(result.summary.validation_rmse[0], score)
         self.assertEqual(result.validation.status.tolist(), ["ok"])
         self.assertEqual(result.validation.n_validation.tolist(), [4])
-        fit = result.validation_fits["baseline"]["fold_1"]
+        fit = result.get_fit(fold_id="fold_1")
         self.assertLess(fit.dataprep.foo.time.max(), 5)
         full = self.study(validation_windows=None)
-        pd.testing.assert_frame_equal(result.weights, full.weights)
-        pd.testing.assert_frame_equal(result.paths, full.paths)
+        pd.testing.assert_series_equal(
+            result.get_fit().weights(round=None), full.get_fit().weights(round=None)
+        )
+        pd.testing.assert_frame_equal(
+            result.paths.query("fold_id == 'policy'"), full.paths
+        )
         pd.testing.assert_frame_equal(
             result.summary[full.summary.columns], full.summary
         )
@@ -159,16 +210,18 @@ class TestSensitivityValidation(unittest.TestCase):
         altered.loc[selected, "y"] += 100
         altered.loc[altered.time >= 5, "x"] *= 1000
         updated = self.study(data=altered)
-        pd.testing.assert_frame_equal(
-            original.validation_weights, updated.validation_weights
+        pd.testing.assert_series_equal(
+            original.get_fit(fold_id="fold_1").weights(round=None),
+            updated.get_fit(fold_id="fold_1").weights(round=None),
         )
         np.testing.assert_array_equal(
-            original.validation_paths.synthetic, updated.validation_paths.synthetic
+            held_out(original).synthetic,
+            held_out(updated).synthetic,
         )
         self.assertGreater(updated.validation.rmse[0], original.validation.rmse[0] + 90)
-        self.assertFalse(np.allclose(original.weights.weight, updated.weights.weight))
+        self.assertFalse(np.allclose(original.get_fit().W, updated.get_fit().W))
         self.assertEqual(
-            updated.validation_registry["baseline"]["fold_1"]["special_predictors"],
+            updated.get_fit(fold_id="fold_1").dataprep.special_predictors,
             [("y", [2, 4], "mean")],
         )
 
@@ -179,10 +232,12 @@ class TestSensitivityValidation(unittest.TestCase):
         updated = self.study(data=data)
         pd.testing.assert_frame_equal(original.validation, updated.validation)
         pd.testing.assert_frame_equal(
-            original.validation_paths, updated.validation_paths
+            held_out(original),
+            held_out(updated),
         )
-        pd.testing.assert_frame_equal(
-            original.validation_weights, updated.validation_weights
+        pd.testing.assert_series_equal(
+            original.get_fit(fold_id="fold_1").weights(round=None),
+            updated.get_fit(fold_id="fold_1").weights(round=None),
         )
         self.assertEqual(updated.summary.status.tolist(), ["failed"])
 
@@ -195,7 +250,7 @@ class TestSensitivityValidation(unittest.TestCase):
             ],
         )
         self.assertEqual(len(result.validation), 6)
-        paths = result.validation_paths.query("spec_id == 'baseline'")
+        paths = held_out(result).query("spec_id == 'baseline'")
         expected = np.sqrt(np.mean(paths.gap**2))
         self.assertAlmostEqual(result.summary.validation_rmse[0], expected)
         self.assertTrue(result.summary.validation_rmse.iloc[1:].isna().all())
@@ -207,8 +262,13 @@ class TestSensitivityValidation(unittest.TestCase):
             result.validation.query("status == 'failed'").message.str.len().gt(0).all()
         )
         self.assertEqual(result.metadata["validation_windows"], [[5], [6, 7, 8]])
+        self.assertTrue(
+            result.validation.query("spec_id == 'late'")
+            .message.str.contains("empty")
+            .all()
+        )
         self.assertEqual(
-            result.validation_registry["late"]["fold_1"]["time_optimize_ssr"], []
+            result.metadata["designs"]["late"]["time_optimize_ssr"], [6, 7, 8]
         )
 
     def test_one_failed_fold_has_no_partial_aggregate(self):
@@ -247,8 +307,8 @@ class TestSensitivityValidation(unittest.TestCase):
         result = self.study()
         self.assertEqual(result.validation.status.tolist(), ["failed"])
         self.assertTrue(np.isnan(result.summary.validation_rmse[0]))
-        self.assertEqual(len(result.validation_weights), 3)
-        self.assertIn("fold_1", result.validation_fits["baseline"])
+        self.assertEqual(len(result.get_fit(fold_id="fold_1").weights(round=None)), 3)
+        self.assertIsInstance(result.get_fit(fold_id="fold_1"), Synth)
 
     def test_declared_threshold_flags_subset_without_discarding_results(self):
         result = self.study(validation_max_rmse=0)
@@ -285,7 +345,7 @@ class TestSensitivityValidation(unittest.TestCase):
         )
         self.assertEqual(result.validation.status.tolist(), ["warning"])
         self.assertEqual(result.summary.validation_status.tolist(), ["warning"])
-        self.assertFalse(result.validation_warnings.empty)
+        self.assertFalse(result.warnings.query("fold_id != 'policy'").empty)
         self.assertTrue(np.isfinite(result.summary.validation_rmse[0]))
         fig, ax = plt.subplots()
         self.assertIs(result.plot_validation(ax), ax)
@@ -299,7 +359,7 @@ class TestSensitivityValidation(unittest.TestCase):
         result = self.study()
         self.assertEqual(result.validation.status.tolist(), ["failed"])
         self.assertIn("nonfinite trajectory", result.validation.message[0])
-        self.assertTrue(result.validation_paths.empty)
+        self.assertTrue(held_out(result).empty)
         self.assertTrue(np.isnan(result.summary.validation_rmse[0]))
         ax = result.plot_validation()
         self.assertFalse(ax.collections)
@@ -320,15 +380,16 @@ class TestSensitivityValidation(unittest.TestCase):
             specifications=[{"name": "short", "time_optimize_ssr": [2, 3, 4]}],
         )
         self.assertEqual(result.validation.status.tolist(), ["failed", "failed"])
-        self.assertIn("fold_1", result.validation_fits["short"])
+        self.assertIsInstance(result.get_fit("short", "fold_1"), Synth)
 
     def test_window_order_and_input_mutation_do_not_change_the_registered_study(self):
         windows = [[6, 7, 8], [4, 5]]
         result = self.study(validation_windows=windows)
         reference = self.study(validation_windows=list(reversed(windows)))
-        pd.testing.assert_frame_equal(
-            result.validation_weights, reference.validation_weights
-        )
+        for fold in ("fold_1", "fold_2"):
+            np.testing.assert_array_equal(
+                result.get_fit(fold_id=fold).W, reference.get_fit(fold_id=fold).W
+            )
         windows[0].append(9)
         self.assertEqual(result.metadata["validation_windows"], [[4, 5], [6, 7, 8]])
 
@@ -343,9 +404,15 @@ class TestSensitivityValidation(unittest.TestCase):
         with patch("pysyncon.base.minimize", side_effect=failed):
             result = self.study(validation_windows=[[5, 6], [7, 8]])
         self.assertEqual(result.validation.status.tolist(), ["warning", "warning"])
-        self.assertFalse(result.validation_warnings.duplicated().any())
+        self.assertFalse(
+            result.warnings.query("fold_id != 'policy'").duplicated().any()
+        )
         self.assertEqual(
-            result.validation_warnings.groupby("fold_id").size().tolist(), [2, 2]
+            result.warnings.query("fold_id != 'policy'")
+            .groupby("fold_id")
+            .size()
+            .tolist(),
+            [2, 2],
         )
 
     def test_fold_tables_carry_labels_signs_counts_and_cutoff_boundary(self):
@@ -354,12 +421,10 @@ class TestSensitivityValidation(unittest.TestCase):
         panel = self.data.pivot(index="time", columns="unit", values="y")
         for number, window in enumerate(windows, 1):
             fold = f"fold_{number}"
-            weights = result.validation_weights.loc[
-                result.validation_weights.fold_id == fold
-            ]
-            self.assertEqual(weights.donor.tolist(), [1, 2, 3])
-            paths = result.validation_paths.loc[result.validation_paths.fold_id == fold]
-            synthetic = panel.loc[window, [1, 2, 3]] @ weights.weight.to_numpy()
+            weights = result.get_fit(fold_id=fold).weights(round=None)
+            self.assertEqual(weights.index.tolist(), [1, 2, 3])
+            paths = result.paths.loc[result.paths.fold_id == fold]
+            synthetic = panel.loc[window, [1, 2, 3]] @ weights.to_numpy()
             np.testing.assert_allclose(paths.observed, panel.loc[window, 0])
             np.testing.assert_allclose(paths.gap, panel.loc[window, 0] - synthetic)
             counts = result.validation.loc[result.validation.fold_id == fold].iloc[0]
