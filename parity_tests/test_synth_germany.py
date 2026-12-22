@@ -2,6 +2,7 @@ import unittest
 import pandas as pd
 
 from pysyncon import Dataprep, Synth
+from pysyncon.utils import PlaceboTest
 
 
 class TestSynthGermany(unittest.TestCase):
@@ -103,6 +104,11 @@ class TestSynthGermany(unittest.TestCase):
             "New Zealand": 0.0,
         }
         self.att = {"att": -1555.1346777620479, "se": 317.6469306023242}
+        # Abadie, Diamond & Hainmueller (2015) find West Germany has the
+        # largest post/pre RMSPE ratio of all the units, giving p = 1/17 for
+        # the 17 units (16 placebos and the treated unit) in this sample
+        self.treatment_time = 1990
+        self.pvalue = 1 / 17
         self.att_time_period = range(1990, 2004)
         self.cis = {
             "value": {
@@ -172,6 +178,23 @@ class TestSynthGermany(unittest.TestCase):
         weights = pd.Series(self.weights, name="weights")
         pd.testing.assert_series_equal(
             weights, synth.weights(round=9), check_exact=False, atol=0.025
+        )
+
+    def test_placebo_pvalue(self):
+        placebo_test = PlaceboTest()
+        placebo_test.fit(
+            dataprep=self.dataprep,
+            scm=Synth(),
+            scm_options={
+                "optim_method": self.optim_method,
+                "optim_initial": self.optim_initial,
+                "custom_V": self.custom_V,
+            },
+        )
+        self.assertAlmostEqual(
+            self.pvalue,
+            placebo_test.pvalue(treatment_time=self.treatment_time),
+            places=3,
         )
 
     def test_att(self):
