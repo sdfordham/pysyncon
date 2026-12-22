@@ -54,8 +54,8 @@ class RobustSynth(BaseSynth):
 
         M_hat = self._sv_decomposition(Y, threshold, sv_count).T
 
-        time_optim_end = 1 + dataprep.time_optimize_ssr[-1]
-        end_idx = X0.index.to_list().index(time_optim_end)
+        # A training-only fold has no observation after its last fitting period.
+        end_idx = X0.index.searchsorted(dataprep.time_optimize_ssr[-1], side="right")
         M_hat_neg = M_hat[:end_idx, :]
         Y1_neg = X1.to_numpy()[:end_idx]
 
