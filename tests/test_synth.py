@@ -389,3 +389,25 @@ class TestSynth(unittest.TestCase):
             Z0=Z0,
             Z1=Z1,
         )
+
+    def test_w_optimize_accuracy(self):
+        # The weights must solve the inner problem accurately, since the outer
+        # optimization over V compares the losses of nearby solutions. For a
+        # convex problem on the simplex `grad @ W - min(grad)` bounds how far
+        # the loss at W is from the minimum.
+        rng = np.random.default_rng(0)
+        for case in range(10):
+            with self.subTest(case=case):
+                X0 = 5.0 + rng.normal(size=(8, 20))
+                X1 = X0 @ rng.dirichlet(np.ones(20)) + 0.1 * rng.normal(size=8)
+                V = rng.dirichlet(np.ones(8))
+                W, loss_W = pysyncon.Synth.w_optimize(V_mat=np.diag(V), X0=X0, X1=X1)
+
+                self.assertAlmostEqual(W.sum(), 1.0, places=9)
+                self.assertGreaterEqual(W.min(), -1e-9)
+                resid = X0 @ W - X1
+                grad = X0.T @ (V * resid)
+                self.assertLess(grad @ W - grad.min(), 1e-5)
+                self.assertAlmostEqual(
+                    loss_W, 0.5 * (V @ resid**2 - V @ X1**2), places=9
+                )

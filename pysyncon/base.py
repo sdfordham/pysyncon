@@ -468,7 +468,7 @@ class VanillaOptimMixin:
         X0: np.ndarray,
         X1: np.ndarray,
         qp_method: Literal["SLSQP"] = "SLSQP",
-        qp_options: dict = {"maxiter": 1000},
+        qp_options: dict = {"maxiter": 2000, "ftol": 1e-12},
     ) -> tuple[np.ndarray, float]:
         """Solves the inner part of the quadratic minimization problem for a
         given V matrix (see Abadie and Gardeazabal :cite:`basque2003`).
@@ -487,7 +487,10 @@ class VanillaOptimMixin:
             Minimization routine to use in scipy minimize to solve the problem
             , by default "SLSQP"
         qp_options : dict, optional
-            Options for scipy minimize, by default {"maxiter": 1000}
+            Options for scipy minimize, by default
+            {"maxiter": 2000, "ftol": 1e-12}. The tolerance is tighter than the
+            scipy default (1e-6) because the outer optimization over V compares
+            the losses of these solutions, so their error is noise to it.
 
         Returns
         -------
@@ -504,6 +507,9 @@ class VanillaOptimMixin:
         def fun(x):
             return 0.5 * x.T @ P @ x - q.T @ x
 
+        def jac(x):
+            return P @ x - q
+
         bounds = Bounds(lb=np.full(n_c, 0.0), ub=np.full(n_c, 1.0))
         constraints = LinearConstraint(A=np.full(n_c, 1.0), lb=1.0, ub=1.0)
 
@@ -511,6 +517,7 @@ class VanillaOptimMixin:
         res = minimize(
             fun=fun,
             x0=x0,
+            jac=jac,
             bounds=bounds,
             constraints=constraints,
             method=qp_method,
